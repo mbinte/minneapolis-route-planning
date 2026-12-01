@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Minneapolis Route Explorer</title>
+<style>
+:root { color-scheme: light; font: 16px system-ui, sans-serif; color: #172b32; background: #f2f5f3; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { max-width: 1180px; margin: auto; padding: 32px 24px; }
+h1 { margin: 0 0 8px; font-size: clamp(1.8rem, 4vw, 3rem); letter-spacing: -.05em; }
+p { margin: 8px 0; color: #42585e; }
+.controls { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin: 22px 0 12px; }
+label { display: grid; gap: 5px; font-size: .85rem; font-weight: 650; }
+input, select, button { font: inherit; padding: 8px 10px; border: 1px solid #9dafad; border-radius: 7px; background: white; color: inherit; }
+input { width: 105px; }
+select { max-width: 175px; }
+button { cursor: pointer; }
+button.primary { background: #153b3b; color: white; border-color: #153b3b; }
+button:disabled { opacity: .5; cursor: default; }
+#status { min-height: 1.5em; font-weight: 650; }
+.maps { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+article { background: white; border: 1px solid #d7e1de; border-radius: 14px; overflow: hidden; }
+article h2 { font-size: 1.12rem; margin: 0; padding: 14px 18px 5px; color: var(--route); }
+dl { display: grid; grid-template-columns: repeat(3, 1fr); margin: 8px 18px 14px; gap: 8px; }
+dt { color: #42585e; font-size: .78rem; }
+dd { margin: 3px 0 0; font-size: 1.08rem; font-weight: 700; }
+canvas { display: block; width: 100%; height: clamp(340px, 52vh, 540px); background: #edf2f0; cursor: crosshair; }
+.notes { font-size: .85rem; }
+@media (max-width: 680px) { .maps { grid-template-columns: 1fr; } main { padding: 22px 14px; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>Minneapolis Route Explorer</h1>
+  <p>Click a start and destination on either map, or choose them from the lists.</p>
+  <div class="controls">
+    <label>Start<select id="start"></select></label>
+    <label>Destination<select id="goal"></select></label>
+    <label>Maneuver delay<select id="penalty"><option value="0">0 seconds</option><option value="15" selected>15 seconds</option><option value="30">30 seconds</option><option value="60">60 seconds</option></select></label>
+    <label>Traffic seed<input id="seed" type="number" min="0" max="999999" step="1" value="5512" required></label>
+    <button class="primary" id="example" disabled>Load example</button>
+    <button id="swap" disabled>Swap</button>
+    <button id="clear" disabled>Clear</button>
+  </div>
+  <p id="status" role="status">Loading street network…</p>
+  <div class="maps">
+    <article style="--route:#a6442b">
+      <h2>Shortest distance</h2>
+      <dl><div><dt>Distance</dt><dd>—</dd></div><div><dt>Estimated time</dt><dd>—</dd></div><div><dt>Left turns</dt><dd>—</dd></div></dl>
+      <canvas aria-label="Shortest-distance route map"></canvas>
+    </article>
+    <article style="--route:#005b76">
+      <h2>Traffic-aware</h2>
+      <dl><div><dt>Distance</dt><dd>—</dd></div><div><dt>Estimated time</dt><dd>—</dd></div><div><dt>Left turns</dt><dd>—</dd></div></dl>
+      <canvas aria-label="Traffic-aware route map"></canvas>
+    </article>
+  </div>
+  <p class="notes">S = start · D = destination · Dashed gold = simulated congestion</p>
+  <p class="notes">Both time estimates apply the same delay to left turns and reversals. The seed doubles travel time on 20% of streets. Distances and times use an assumed map scale and a 40 km/h base speed.</p>
+</main>
+<script>
+"use strict";
+const get = id => document.getElementById(id);
+const start = get("start"), goal = get("goal"), seed = get("seed"), penalty = get("penalty");
+const status = get("status");
+const canvases = [...document.querySelectorAll("canvas")];
+const colors = ["#a6442b", "#005b76"];
+let network, bounds, comparison, pending, nextPoint = "start";
+
+function coordinates(canvas) {
+  const {width, height} = canvas.getBoundingClientRect();
+  const [minX, minY, maxX, maxY] = bounds;
+  const scale = Math.min((width - 42) / (maxX - minX), (height - 42) / (maxY - minY));
+  const xOffset = (width - (maxX - minX) * scale) / 2;
+  const yOffset = (height - (maxY - minY) * scale) / 2;
+  return network.nodes.map(([x, y]) => [xOffset + (x - minX) * scale, yOffset + (maxY - y) * scale]);
+}
+
+function draw() {
+  if (!network) return;
+  canvases.forEach((canvas, index) => {
+    const {width, height} = canvas.getBoundingClientRect();
+    const ratio = window.devicePixelRatio || 1;
+    canvas.width = Math.round(width * ratio);
+    canvas.height = Math.round(height * ratio);
+    const ctx = canvas.getContext("2d");
+    ctx.scale(ratio, ratio);
+    const points = coordinates(canvas);
+    function strokes(paths, color, width, dash = []) {
+      ctx.beginPath();
+      for (const path of paths) {
+        ctx.moveTo(...points[path[0]]);
+        for (const id of path.slice(1)) ctx.lineTo(...points[id]);
+      }
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.setLineDash(dash);
+      ctx.stroke();
+    }
+    strokes(network.streets, "#a8bab7", 1);
+    if (comparison) {
+      strokes(comparison.congested, "#a4792d", 1.6, [3, 3]);
+      const path = comparison.routes[index].path;
+      strokes([path], "#fff", 7);
+      strokes([path], colors[index], 4);
+    }
+    for (const [select, label] of [[start, "S"], [goal, "D"]]) {
+      if (select.value === "") continue;
+      const [x, y] = points[Number(select.value)];
+      ctx.beginPath();
+      ctx.arc(x, y, 9, 0, 2 * Math.PI);
+      ctx.fillStyle = "#153b3b";
+      ctx.fill();
+      ctx.fillStyle = "#fff";
+      ctx.font = "bold 11px system-ui";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(label, x, y);
+    }
+  });
+}
+
+async function update() {
+  pending?.abort();
+  comparison = null;
+  document.querySelectorAll("dd").forEach(value => value.textContent = "—");
+  draw();
+  if (start.value === "" || goal.value === "") {
+    status.textContent = start.value === "" ? "Choose a starting intersection." : "Choose a destination.";
+    return;
+  }
+  if (start.value === goal.value) {
+    status.textContent = "Choose two different intersections.";
+    return;
+  }
+  if (!seed.checkValidity()) {
+    status.textContent = "Enter a traffic seed between 0 and 999999.";
+    return;
+  }
+  const request = new AbortController();
+  pending = request;
+  status.textContent = "Calculating routes…";
+  const params = new URLSearchParams({start: start.value, goal: goal.value, seed: seed.value, penalty: penalty.value});
+  try {
+    const response = await fetch("/compare?" + params, {signal: request.signal});
+    const result = await response.json();
+    if (request.signal.aborted) return;
+    if (!response.ok) throw new Error(result.error);
+    comparison = result;
+    document.querySelectorAll("article").forEach((card, index) => {
+      const route = result.routes[index];
+      const values = [(route.meters / 1000).toFixed(2) + " km", route.seconds.toFixed(1) + " s", route.turns];
+      card.querySelectorAll("dd").forEach((field, j) => field.textContent = values[j]);
+    });
+    const saved = result.routes[0].seconds - result.routes[1].seconds;
+    status.textContent = saved < 0.05 ? "The routes have the same estimated time to the displayed precision."
+      : "Traffic-aware route saves " + saved.toFixed(1) + " simulated seconds.";
+    draw();
+  } catch (error) {
+    if (!request.signal.aborted) status.textContent = error.message;
+  }
+}
+
+function loadExample() {
+  [start.value, goal.value] = network.example;
+  seed.value = 5512;
+  penalty.value = 15;
+  nextPoint = "start";
+  update();
+}
+
+async function initialize() {
+  for (const control of [start, goal, seed, penalty]) control.disabled = true;
+  try {
+    const response = await fetch("/map");
+    if (!response.ok) throw new Error("Map request failed.");
+    network = await response.json();
+    const [xs, ys] = [0, 1].map(axis => network.nodes.map(point => point[axis]));
+    bounds = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+    for (const select of [start, goal]) {
+      select.add(new Option("Choose intersection", ""));
+      network.nodes.forEach(([x, y], id) => select.add(new Option(x + ", " + y, id)));
+    }
+    for (const control of [start, goal, seed, penalty, get("swap"), get("clear"), get("example")]) control.disabled = false;
+    const resize = new ResizeObserver(draw);
+    canvases.forEach(canvas => {
+      resize.observe(canvas);
+      canvas.addEventListener("click", event => {
+        const rect = canvas.getBoundingClientRect();
+        let hit = -1, closest = 13 ** 2;
+        coordinates(canvas).forEach(([x, y], id) => {
+          const distance = (event.clientX - rect.left - x) ** 2 + (event.clientY - rect.top - y) ** 2;
+          if (distance <= closest) { hit = id; closest = distance; }
+        });
+        if (hit < 0) return;
+        if (start.value === "" || (goal.value !== "" && nextPoint === "start")) {
+          start.value = hit;
+          goal.value = "";
+          nextPoint = "goal";
+        } else {
+          goal.value = hit;
+          nextPoint = "start";
+        }
+        update();
+      });
+    });
+    get("example").onclick = loadExample;
+    get("clear").onclick = () => { start.value = goal.value = ""; nextPoint = "start"; update(); };
+    get("swap").onclick = () => { [start.value, goal.value] = [goal.value, start.value]; update(); };
+    for (const control of [start, goal, seed, penalty]) control.addEventListener("change", update);
+    loadExample();
+  } catch (error) {
+    status.textContent = error.message;
+  }
+}
+
+initialize();
+</script>
+</body>
+</html>

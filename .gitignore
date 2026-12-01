@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.venv/
+.DS_Store
+/map.csv
+/map.pdf
+/route_planning/results/
+/route_planning/results_*/
